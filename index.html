@@ -37,10 +37,123 @@ textarea{width:100%;background:#101827;color:#eef3ff;border:1px solid #46536a;bo
 .walletGrid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:16px 0}.walletTile{position:relative;overflow:hidden;text-align:center;border:1px solid var(--tone);border-radius:18px;padding:15px 5px 12px;background:radial-gradient(ellipse at 50% 0,var(--wash),#101724 75%);box-shadow:inset 0 1px #ffffff18}.walletTile strong{display:block;font-size:clamp(22px,5vw,34px);color:var(--tone);line-height:1.1}.walletTile small{display:block;color:#e7edff;font-size:11px}.walletTile svg{width:54px;height:54px;filter:drop-shadow(0 0 10px var(--tone))}.artifactCard{--tone:#6fe4a5;--wash:#214e3c;display:flex;align-items:center;gap:14px;padding:12px;border:1px solid var(--tone);border-radius:16px;background:linear-gradient(110deg,var(--wash),#0c1420 85%);margin:10px 0}.artifactCard.standard,.walletTile.standard{--tone:#77baff;--wash:#213e67}.artifactCard.elite,.walletTile.elite{--tone:#e5a0ff;--wash:#54234e}.walletTile.basic{--tone:#a9a0ff;--wash:#353267}.artifactCard .bottle{width:76px;height:86px;flex:none;filter:drop-shadow(0 0 9px var(--tone))}.artifactCard .details{flex:1;min-width:0}.artifactCard b{color:#f5f5ff}.artifactCard small{color:var(--tone)}.artifactCard button{color:var(--tone);border-color:var(--tone);background:#101624}.artifactCard .rarity{font-size:10px;letter-spacing:.12em;text-transform:uppercase}.rewardReveal{position:fixed;inset:0;z-index:110;display:grid;place-items:center;background:#050714df;padding:20px;animation:appear .25s ease}.rewardReveal section{width:min(100%,380px);text-align:center;background:radial-gradient(ellipse at 50% 10%,var(--wash),#101421 75%);border:1px solid var(--tone);border-radius:24px;padding:26px;box-shadow:0 0 40px var(--wash);animation:huntReveal .4s ease}.rewardReveal .bottle{width:120px;height:140px;filter:drop-shadow(0 0 14px var(--tone))}.rewardReveal h2{color:var(--tone)}.rewardReveal button{margin-top:12px}.rewardReveal.basic{--tone:#6fe4a5;--wash:#214e3c}.rewardReveal.standard{--tone:#77baff;--wash:#213e67}.rewardReveal.elite{--tone:#e5a0ff;--wash:#54234e}@media(max-width:420px){.artifactCard{gap:8px}.artifactCard .bottle{width:54px;height:68px}.artifactCard button{padding:8px}.walletGrid{gap:5px}.walletTile svg{width:40px;height:40px}}
 </style></head><body><main><header><span class="brand">◈ HUNTER SYSTEM</span><span id="status"></span></header><div id="app"></div></main><nav id="nav"></nav><script>
 const stats=['Strength','Stamina','Intellect','Discipline','Looks','Social','Financial'];const fresh=()=>({name:'Hunter',tasks:[],goals:[],rewards:[{id:1,name:'Free time',cost:20}],owned:[],xp:0,coins:0,stats:Object.fromEntries(stats.map(s=>[s,10])),log:[]});let state=fresh(),rev=0,token='',page='Home',busy=false,connected=false;const $=id=>document.getElementById(id);const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));const uid=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,8);const today=()=>new Date().toLocaleDateString('en-CA');
-const STORE='hunterProgressV1';
-async function api(method,body){if(method==='GET'){let raw=localStorage.getItem(STORE);return raw?JSON.parse(raw):{revision:0,state:null}}let old=await api('GET');if(old.revision!==body.revision)throw Error('Progress changed in another tab. Reload before editing.');let out={revision:old.revision+1,state:body.state};localStorage.setItem(STORE,JSON.stringify(out));return out}
-async function connect(){try{let d=await api('GET');rev=d.revision;state=d.state||fresh();connected=true;page='Home';let changed=installCatalog();if(state.playerAccepted===undefined&&(state.xp>0||state.tasks.length||state.goals.length)){state.playerAccepted=true;changed=true;}if(dailyCheck()||changed){render();save()}else render()}catch(e){$('status').textContent='Local storage unavailable: '+e.message;alert('Could not open local progress. Check browser storage settings.')}}
-async function save(){busy=true;$('status').textContent='Saving…';try{let d=await api('POST',{revision:rev,state});rev=d.revision;$('status').textContent='Saved locally'}catch(e){$('status').textContent=e.message;alert(e.message+' Changes may not be saved.')}finally{busy=false;render(false)}}
+
+const SB_URL='https://rcpadfiyoohepvcdtwbd.supabase.co';
+const SB_KEY='sb_publishable_LC1yzK0ho91bv-SEkOGVig_4AjfYLss';
+const SESSION='hunterSessionV2';
+let session=null, cloudStatus='Signed out', authBusy=false, conflict=false;
+const cacheKey=()=> 'hunterCloudV2_'+session.user.id;
+const readCache=()=>{let v=localStorage.getItem(cacheKey());return v?JSON.parse(v):{revision:0,state:null,stamp:null,dirty:false}};
+const writeCache=v=>localStorage.setItem(cacheKey(),JSON.stringify(v));
+function storeSession(v){session=v;if(v)localStorage.setItem(SESSION,JSON.stringify(v));else localStorage.removeItem(SESSION)}
+async function request(path,opts={},auth=false){
+ let headers={'apikey':SB_KEY,'Content-Type':'application/json',...(opts.headers||{})};
+ if(auth){await refreshSession();headers.Authorization='Bearer '+session.access_token}
+ let res=await fetch(SB_URL+path,{...opts,headers});
+ let text=await res.text(), data=text?JSON.parse(text):null;
+ if(!res.ok)throw Error(data?.msg||data?.message||data?.error_description||'Request failed ('+res.status+')');
+ return data;
+}
+async function refreshSession(){
+ if(!session)throw Error('Please sign in');
+ if(session.expires_at && session.expires_at*1000>Date.now()+60000)return;
+ let v=await request('/auth/v1/token?grant_type=refresh_token',{method:'POST',body:JSON.stringify({refresh_token:session.refresh_token})});
+ storeSession({...v,expires_at:v.expires_at||Math.floor(Date.now()/1000)+v.expires_in});
+}
+async function remoteRead(){
+ let rows=await request('/rest/v1/player_progress?select=progress,updated_at&user_id=eq.'+encodeURIComponent(session.user.id),{},true);
+ return rows[0]||null;
+}
+async function remoteWrite(c){
+ let stamp=new Date().toISOString(), row={user_id:session.user.id,progress:c.state,updated_at:stamp};
+ if(c.stamp){
+  let rows=await request('/rest/v1/player_progress?user_id=eq.'+encodeURIComponent(session.user.id)+'&updated_at=eq.'+encodeURIComponent(c.stamp),{method:'PATCH',headers:{Prefer:'return=representation'},body:JSON.stringify(row)},true);
+  if(!rows.length)throw Error('CLOUD_CONFLICT');
+  return rows[0].updated_at;
+ }else{
+  let rows=await request('/rest/v1/player_progress',{method:'POST',headers:{Prefer:'return=representation'},body:JSON.stringify(row)},true);
+  return rows[0].updated_at;
+ }
+}
+async function syncCache(){
+ if(!session||!navigator.onLine)return;
+ let c=readCache();if(!c.dirty||conflict)return;
+ try{c.stamp=await remoteWrite(c);c.dirty=false;writeCache(c);cloudStatus='Cloud synced'}
+ catch(e){if(e.message==='CLOUD_CONFLICT'||/duplicate key|23505/i.test(e.message)){conflict=true;cloudStatus='Cloud conflict: open Settings'}else cloudStatus='Saved locally · sync pending'}
+}
+async function api(method,body){
+ if(!session)throw Error('Sign in first');
+ let c=readCache();
+ if(method==='GET')return {revision:c.revision,state:c.state};
+ if(c.revision!==body.revision)throw Error('Progress changed in another tab. Reload before editing.');
+ let out={...c,revision:c.revision+1,state:body.state,dirty:true};
+ writeCache(out);return out;
+}
+async function connect(){
+ try{
+  let raw=localStorage.getItem(SESSION);
+  if(!raw){authScreen();return}
+  storeSession(JSON.parse(raw));await enterAccount();
+ }catch(e){storeSession(null);authScreen('Please sign in again.')}
+}
+async function enterAccount(){
+ let c=readCache();conflict=false;
+ try{
+  let row=await remoteRead();
+  if(c.dirty){
+   if((row?.updated_at||null)!==c.stamp){conflict=true;cloudStatus='Cloud conflict: open Settings'}
+   else {await syncCache();c=readCache()}
+  }else if(row){c={revision:c.revision+1,state:row.progress,stamp:row.updated_at,dirty:false};writeCache(c);cloudStatus='Cloud synced'}
+  else cloudStatus='Ready to sync';
+ }catch(e){if(!c.state)throw e;cloudStatus='Offline · saved locally'}
+ rev=c.revision;state=c.state||fresh();connected=true;page='Home';
+ let changed=installCatalog();
+ if(state.playerAccepted===undefined&&(state.xp>0||state.tasks.length||state.goals.length)){state.playerAccepted=true;changed=true}
+ if(dailyCheck()||changed||!c.state){render();await save()}else render();
+}
+async function save(){
+ if(!session)return;busy=true;$('status').textContent='Saving…';
+ try{let d=await api('POST',{revision:rev,state});rev=d.revision;cloudStatus='Saved locally · sync pending';await syncCache();$('status').textContent=cloudStatus}
+ catch(e){$('status').textContent=e.message;alert(e.message+' Changes may not be saved.')}
+ finally{busy=false;render(false)}
+}
+function authScreen(message=''){
+ connected=false;$('nav').innerHTML='';$('status').textContent='Signed out';
+ $('app').innerHTML=`<section class="panel hero"><div class="eyebrow">System access</div><h1>Hunter Login</h1><p class="muted">Sign in to sync your progress across devices.</p><form id="authForm"><label>Email<input id="authEmail" type="email" autocomplete="email" required></label><label>Password<input id="authPass" type="password" autocomplete="current-password" minlength="6" required></label><button class="primary" type="submit">Login</button><button type="button" id="signupBtn" style="width:100%;margin-top:8px">Create account</button></form><p id="authMsg" role="status">${esc(message)}</p></section>`;
+ $('authForm').onsubmit=e=>{e.preventDefault();authSubmit(false)};
+ $('signupBtn').onclick=()=>{if($('authForm').reportValidity())authSubmit(true)};
+}
+async function authSubmit(signup){
+ if(authBusy)return;authBusy=true;
+ let email=$('authEmail').value.trim(),password=$('authPass').value;
+ $('authMsg').textContent=signup?'Creating account…':'Signing in…';
+ try{
+  let v=await request(signup?'/auth/v1/signup':'/auth/v1/token?grant_type=password',{method:'POST',body:JSON.stringify({email,password})});
+  if(!v.access_token){$('authMsg').textContent='Check your email and confirm your account, then return here to log in.';return}
+  storeSession({...v,expires_at:v.expires_at||Math.floor(Date.now()/1000)+v.expires_in});await enterAccount();
+ }catch(e){storeSession(null);authScreen(e.message)}finally{authBusy=false}
+}
+async function signOut(){
+ if(busy)return;
+ if(readCache().dirty&&!confirm('Progress is not fully synced. Sign out and keep the local copy on this device?'))return;
+ try{await request('/auth/v1/logout',{method:'POST'},true)}catch(e){}
+ storeSession(null);state=fresh();rev=0;conflict=false;authScreen();
+}
+async function resolveCloud(useCloud){
+ if(busy||!session)return;
+ if(!confirm(useCloud?'Replace this device’s progress with cloud progress?':'Replace cloud progress with this device’s progress?'))return;
+ busy=true;
+ try{
+  let row=await remoteRead(),c=readCache();
+  if(useCloud){if(!row)throw Error('No cloud progress found');c={revision:c.revision+1,state:row.progress,stamp:row.updated_at,dirty:false};writeCache(c);rev=c.revision;state=c.state;conflict=false;cloudStatus='Cloud synced'}
+  else{c.stamp=row?.updated_at||null;c.dirty=true;writeCache(c);conflict=false;await syncCache()}
+ }catch(e){alert(e.message)}finally{busy=false;render()}
+}
+async function syncNow(){
+ if(busy||!session)return;busy=true;
+ try{await syncCache()}finally{busy=false;render()}
+}
+window.addEventListener('online',()=>{if(connected)syncNow()});
 function change(fn){if(busy||!connected)return;fn();closeQuest();render();save()}
 function need(l){return l===1?100:180+(l-2)*35}
 function progress(){let x=Math.max(0,Number(state.xp)||0),l=1;while(l<100&&x>=need(l)){x-=need(l);l++}return {l,x,cap:l===100?0:need(l)}}
@@ -164,15 +277,21 @@ document.addEventListener('keydown',e=>{if(e.key==='Escape')closePotion()});
 function go(p){page=p;render()}
 const paths=['M3 10 L12 3 L21 10 V21 H15 V14 H9 V21 H3 Z','M5 4 H19 V21 H5 Z M8 10 L10 12 L15 8 M8 16 H16','M5 21 V3 H19 L16 8 L19 13 H5','M3 9 H21 V21 H3 Z M2 9 L5 3 H19 L22 9 M9 21 V14 H15 V21','M4 20 V13 M10 20 V8 M16 20 V3 M22 20 H2','M12 3 L15 6 L19 6 L21 10 L19 14 L19 18 L15 20 L12 18 L8 20 L5 18 L5 14 L3 10 L5 6 L9 6 Z M15 12 A3 3 0 1 1 9 12 A3 3 0 1 1 15 12'];
 const avatar='<div class="avatar"><svg viewBox="0 0 48 48" fill="none" stroke="#8ae8ff" stroke-width="1.7"><path d="M24 3 L41 10 V24 Q40 36 24 44 Q8 36 7 24 V10 Z"/><path d="M24 10 L32 23 L24 35 L16 23 Z M16 23 H32 M24 10 V35"/></svg></div>';
-function render(reset=true){if(!connected){$('nav').innerHTML='';$('app').innerHTML='<section class="panel hero"><div class="eyebrow">System access</div><h1>Connect your system</h1><p class="muted">Enter your existing Hunter Key.</p><input id="key" type="password" placeholder="Hunter Key"><button class="primary" onclick="connect()">Connect</button></section>';return}if(reset)$('status').textContent='Local mode';$('nav').innerHTML='<div class="navinner">'+['Home','Quests','Campaigns','Store','Stats','Settings'].map((p,i)=>`<button class="${page===p?'active':''}" onclick="go('${p}')"><svg viewBox="0 0 24 24"><path d="${paths[i]}"/></svg>${p}</button>`).join('')+'</div>';let s=state,html='',active=s.tasks.filter(t=>!t.done);
+function render(reset=true){if(!connected){$('nav').innerHTML='';$('app').innerHTML='<section class="panel hero"><div class="eyebrow">System access</div><h1>Connect your system</h1><p class="muted">Enter your existing Hunter Key.</p><input id="key" type="password" placeholder="Hunter Key"><button class="primary" onclick="connect()">Connect</button></section>';return}if(reset)$('status').textContent=cloudStatus;$('nav').innerHTML='<div class="navinner">'+['Home','Quests','Campaigns','Store','Stats','Settings'].map((p,i)=>`<button class="${page===p?'active':''}" onclick="go('${p}')"><svg viewBox="0 0 24 24"><path d="${paths[i]}"/></svg>${p}</button>`).join('')+'</div>';let s=state,html='',active=s.tasks.filter(t=>!t.done);
 if(page==='Home'){let p=progress();html=`<section class="panel hero dashboardHero"><div class="row"><span class="eyebrow">Hunter profile</span><span class="rankBadge">RANK ${rank(p.l)}</span></div><div class="heroGrid"><div class="heroInfo"><small>LEVEL</small><div class="bigLevel">${p.l}</div><h2>${esc(s.name)}</h2><button onclick="go('Settings')">Edit name</button></div><div class="artWrap">${heroArt(p.l)}</div></div><div class="row"><small>XP progress</small><b>${p.l===100?'MAX LEVEL':p.x+' / '+p.cap+' XP · '+Math.floor(100*p.x/p.cap)+'%'}</b></div><div class="bar"><i style="width:${p.l===100?100:100*p.x/p.cap}%"></i></div></section><div class="dashPair"><section class="panel streak"><div class="fire">🔥</div><div><span class="eyebrow">Streak</span><h2>${streak()} days</h2></div></section><section class="panel clock"><span class="eyebrow">Daily reset</span><h2 id="countdown">--:--:--</h2><small>Local midnight</small></section></div><section class="panel"><div class="eyebrow">Hunter attributes</div><h2>Stats</h2><div class="stats">${statCards(s)}</div></section><section class="panel huntPanel huntEnter"><div class="questLabel">Quest · System notification</div><h2 class="huntTitle">Today's Hunt</h2>${active.length?active.slice(0,3).map(questCard).join(''):'<p class="empty">No active quests yet.</p>'}<button class="primary" onclick="go('Quests')">Enter Quest Board →</button><small>Shadow Fragments: ${s.coins} · Streak protection: ${s.protections||0} · Penalties: ${s.penalties||0}</small></section>`}
 if(page==='Quests'){html=`<div class="questLabel">System · Tasks</div><h1 class="questTitle">Execution Board</h1><p class="muted">Complete quests to earn XP and Shadow Fragments.</p><div class="metrics four"><div class="metric"><small>Active</small><b>${active.length}</b></div><div class="metric"><small>Done</small><b>${s.tasks.length-active.length}</b></div><div class="metric xpMetric"><small>XP</small><b>${s.xp}</b></div><div class="metric xpMetric"><small>Shadow Fragments</small><b>${s.coins}</b></div></div><p class="muted">Quest fragments earned: ${s.log.reduce((n,l)=>n+(Number(l.coins)||0),0)} · Loot fragments: ${(s.boxes||[]).reduce((n,b)=>n+(Number(b.coinReward)||0),0)}</p><button class="createQuest" onclick="openQuest()">＋ Create New Quest</button><section class="panel"><h2 class="huntTitle">Today's Quests</h2>${s.tasks.map(questCard).join('')||'<p class="empty">No quests yet.</p>'}</section>`}
 if(page==='Campaigns'){html=`<div class="campaignPage"><div class="eyebrow" style="color:var(--violet)">Campaign system</div><h1 class="campaignTitle">Campaigns</h1><p class="muted">Track your goals, milestones and loot.</p>${campaignHistory?historyPanel():`<div class="row"><button class="primary" onclick="openCampaign()">＋ Create Campaign</button><button onclick="toggleCampaignHistory()">History</button></div>${s.goals.filter(g=>!g.completed).map(g=>{let a=s.tasks.filter(t=>String(t.goal)===String(g.id)),n=a.filter(t=>t.done).length,m=g.milestones||[],done=m.filter(x=>x.done).length;return `<section class="panel campaignCard"><span class="pill">Campaign</span><h2>${esc(g.name)}</h2><p>${esc(g.endGoal||'')}</p><small>${g.deadline?'Deadline: '+esc(g.deadline)+' · '+Number(g.days)+' days · ':''}${done} / ${m.length} milestones · ${n} / ${a.length} quests</small><div class="bar"><i style="width:${m.length?100*done/m.length:a.length?100*n/a.length:0}%"></i></div><button onclick="viewGoal('${g.id}')">View Goal →</button></section>`}).join('')||'<p class="empty">No active campaigns.</p>'}<section class="panel campaignCard"><h2>Loot boxes</h2>${lootList()}</section>`}</div>`}
 if(page==='Store'){html=storeHTML()}
 if(page==='Stats'){html=`<div class="eyebrow">Hunter progress</div><h1>Statistics</h1><section class="panel"><div class="rankMedal">${rank(level())}</div><h2>Level ${level()}</h2><div class="metrics"><div class="metric"><small>Total XP</small><b>${s.xp}</b></div><div class="metric"><small>Completed</small><b>${s.log.length}</b></div><div class="metric"><small>Shadow Fragments</small><b>${s.coins}</b></div></div><div class="stats">${statCards(s)}</div></section><section class="panel"><button onclick="toggleActivity()">${activityOpen?'Hide':'View'} Exercise History</button>${activityOpen?s.log.slice().reverse().map(l=>`<div class="task"><b>${esc(l.name)}</b><br><small>${esc(l.date)} · +${l.xp} XP</small></div>`).join('')||'<p class="empty">No completed quests yet.</p>':''}</section>`}
-if(page==='Settings'){html=`<div class="eyebrow">System</div><h1>Settings</h1><section class="panel"><details><summary>${s.name&&s.name!=='Hunter'?'Rename Hunter':'Set Name'}</summary><label>Full name<input id="name" value="${esc(s.name==='Hunter'?'':s.name)}"></label><button class="primary" onclick="change(()=>state.name=cap($('name').value.trim())||'Hunter')">Save Name</button></details></section><section class="panel"><details><summary>Audio Settings</summary><label>Background music file<input type="file" accept="audio/*" onchange="saveAudio(this,'music')"></label><button onclick="removeAudio('music')">Remove music</button><label><input type="checkbox" style="width:auto" ${localStorage.getItem('music')==='on'?'checked':''} onchange="localStorage.setItem('music',this.checked?'on':'off');customMusicToggle()"> Background music</label><label>Level-up voice file<input type="file" accept="audio/*" onchange="saveAudio(this,'voice')"></label><button onclick="removeAudio('voice')">Remove voice</button><label><input type="checkbox" style="width:auto" ${localStorage.getItem('hunterVoice')!=='off'?'checked':''} onchange="localStorage.setItem('hunterVoice',this.checked?'on':'off')"> Level-up voice</label><label><input type="checkbox" style="width:auto" ${localStorage.getItem('sfx')!=='off'?'checked':''} onchange="localStorage.setItem('sfx',this.checked?'on':'off')"> Sound effects</label></details></section><section class="panel"><h2>Reset progression</h2><p>Erase all progress and start a new journey.</p><button onclick="resetAll()">Reset all progression</button></section><section class="panel"><h2>Local backup</h2><p class="muted">Progress is stored on this browser. Export a backup to move it to another device.</p><button onclick="exportBackup()">Export progress</button> <button onclick="document.getElementById('backupFile').click()">Import progress</button><input id="backupFile" type="file" accept="application/json,.json" style="display:none" onchange="importBackup(this)"></section>`}
+if(page==='Settings'){html=`<div class="eyebrow">System</div><h1>Settings</h1><section class="panel"><h2>Account &amp; Cloud</h2><p class="muted">${esc(session?.user?.email||'')} · ${esc(cloudStatus)}</p><button onclick="syncNow()">Sync now</button> <button onclick="signOut()">Logout</button>${conflict?'<p>Progress differs on this device and the cloud. Choose which copy to keep.</p><button onclick="resolveCloud(true)">Use cloud copy</button> <button onclick="resolveCloud(false)">Use device copy</button>':''}</section><section class="panel"><details><summary>${s.name&&s.name!=='Hunter'?'Rename Hunter':'Set Name'}</summary><label>Full name<input id="name" value="${esc(s.name==='Hunter'?'':s.name)}"></label><button class="primary" onclick="change(()=>state.name=cap($('name').value.trim())||'Hunter')">Save Name</button></details></section><section class="panel"><details><summary>Audio Settings</summary><label>Background music file<input type="file" accept="audio/*" onchange="saveAudio(this,'music')"></label><button onclick="removeAudio('music')">Remove music</button><label><input type="checkbox" style="width:auto" ${localStorage.getItem('music')==='on'?'checked':''} onchange="localStorage.setItem('music',this.checked?'on':'off');customMusicToggle()"> Background music</label><label>Level-up voice file<input type="file" accept="audio/*" onchange="saveAudio(this,'voice')"></label><button onclick="removeAudio('voice')">Remove voice</button><label><input type="checkbox" style="width:auto" ${localStorage.getItem('hunterVoice')!=='off'?'checked':''} onchange="localStorage.setItem('hunterVoice',this.checked?'on':'off')"> Level-up voice</label><label><input type="checkbox" style="width:auto" ${localStorage.getItem('sfx')!=='off'?'checked':''} onchange="localStorage.setItem('sfx',this.checked?'on':'off')"> Sound effects</label></details></section><section class="panel"><h2>Reset progression</h2><p>Erase all progress and start a new journey.</p><button onclick="resetAll()">Reset all progression</button></section><section class="panel"><h2>Local backup</h2><p class="muted">Export a backup of your progress and local media.</p><button onclick="exportBackup()">Export progress</button> <button onclick="document.getElementById('backupFile').click()">Import progress</button><input id="backupFile" type="file" accept="application/json,.json" style="display:none" onchange="importBackup(this)"></section>`}
 $('app').innerHTML=effectPanel()+html+penaltyPanel();tick()}
-async function reload(){if(busy)return;try{let d=await api('GET');rev=d.revision;state=d.state||fresh();if(dailyCheck()){render();save()}else render();$('status').textContent='Refreshed'}catch(e){alert(e.message)}}
+async function reload(){
+ if(busy||!session||!navigator.onLine)return;busy=true;
+ try{
+  await syncCache();let c=readCache();if(c.dirty||conflict)return;
+  let row=await remoteRead();if(row&&row.updated_at!==c.stamp){c={revision:c.revision+1,state:row.progress,stamp:row.updated_at,dirty:false};writeCache(c);rev=c.revision;state=c.state;cloudStatus='Cloud synced';if(dailyCheck()){busy=false;render();await save()}else render()}
+ }catch(e){cloudStatus='Offline · saved locally'}finally{busy=false}
+}
 function tick(){document.querySelectorAll('.effectClock[data-exp]').forEach(x=>{let t=Number(x.dataset.exp);if(t&&t>Date.now()){let n=Math.ceil((t-Date.now())/1000);x.textContent=[Math.floor(n/3600),Math.floor(n%3600/60),n%60].map(v=>String(v).padStart(2,'0')).join(':')}});let el=$('countdown');if(!el)return;let now=new Date(),mid=new Date(now);mid.setHours(24,0,0,0);let sec=Math.ceil((mid-now)/1000);el.textContent=[Math.floor(sec/3600),Math.floor(sec%3600/60),sec%60].map(n=>String(n).padStart(2,'0')).join(':')}
 document.addEventListener('focusout',e=>{let el=e.target;if((el.tagName==='INPUT'&&el.type==='text'||el.tagName==='TEXTAREA')&&el.value){el.value=el.value.split('\n').map(cap).join('\n')}});
 setInterval(()=>{tick();if(connected&&!busy&&state.dailyDate!==day()){if(dailyCheck()){render();save()}}},1000);
